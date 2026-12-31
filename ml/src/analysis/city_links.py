@@ -17,7 +17,8 @@ LAGS = (1, 3, 6, 12, 24)
 MIN_CASES = 100
 
 
-def main():
+
+if __name__ == "__main__":
     names, times, data = load_cities()
     keep = times < C.TRAIN_END
     rain, times = data["precipitation"][keep], times[keep]
@@ -40,7 +41,7 @@ def main():
                     continue
                 p, usual = later[rainy, b].mean(), normal[s[rainy]].mean()
                 rows.append((frm, to, lag, round(dist[b, a]), int(rainy.sum()), p,
-                             later[clear, b].mean(), usual, p / max(usual, 1e-6)))
+                                later[clear, b].mean(), usual, p / max(usual, 1e-6)))
     links = pd.DataFrame(rows, columns=["from", "to", "hours_later", "km", "cases",
                                         "p_rain_if_raining", "p_rain_if_dry",
                                         "p_usual_month_hour", "lift"])
@@ -50,8 +51,4 @@ def main():
     into = links[(links["to"] == C.TARGET_CITY) & (links["hours_later"] == 3)]
     print(f"\nChance of rain in {C.TARGET_CITY} 3 h later, while it is still dry there:")
     print(into.sort_values("lift", ascending=False).drop(columns=["to", "hours_later"])
-          .round(3).to_string(index=False))
-
-
-if __name__ == "__main__":
-    main()
+            .round(3).to_string(index=False))
