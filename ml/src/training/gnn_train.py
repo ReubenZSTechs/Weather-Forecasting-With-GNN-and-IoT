@@ -119,7 +119,8 @@ def linear_warmup(opt, warmup_frac, total_steps):
 
 def fit(model, g, train_t, val_t, device, *, epochs, samples, batch_size, lr, weight_decay,
         patience, seed, warmup_frac=0.0):
-    """Train with early stopping. Leaves the best weights in `model`, returns the best val loss."""
+    """Train with early stopping. Leaves the best weights in `model`.
+    Returns (best val loss, val loss of the last epoch)."""
     rng = np.random.default_rng(seed)
     opt = torch.optim.AdamW(model.parameters(), lr, weight_decay=weight_decay)
     steps_per_epoch = -(-min(samples, len(train_t)) // batch_size)      # rounded up
@@ -158,7 +159,7 @@ def fit(model, g, train_t, val_t, device, *, epochs, samples, batch_size, lr, we
     if best_state is None:
         raise RuntimeError("Validation loss was never a number; try a lower learning rate")
     model.load_state_dict(best_state)
-    return best
+    return best, val
 
 
 
