@@ -22,6 +22,7 @@ class GraphAttention(nn.Module):
         self.q_norm, self.k_norm = nn.RMSNorm(dim // heads), nn.RMSNorm(dim // heads)
         self.edge = nn.Linear(edge_dim, heads)
         self.out = nn.Linear(dim, dim)
+
         # "Listen to nobody" option, so a useless neighbour can be ignored.
         self.null = nn.Parameter(torch.zeros(heads))
 
@@ -29,28 +30,62 @@ class GraphAttention(nn.Module):
         B, N, D = h.shape
         q, k, v = (f(h).view(B, N, self.heads, -1) for f in (self.q, self.k, self.v))
         q, k, v = self.q_norm(q), self.k_norm(k), F.gelu(v)
+
         score = torch.einsum("bihd,bjhd->bhij", q, k) / q.shape[-1] ** 0.5
         score = score + self.edge(edge).permute(0, 3, 1, 2)
         score = score.masked_fill(torch.eye(N, dtype=torch.bool, device=h.device), float("-inf"))
+
         null = self.null.view(1, -1, 1, 1).expand(B, -1, N, 1)
+
         att = torch.cat([score, null], -1).softmax(-1)[..., :N]         # [B, heads, to, from]
         msg = torch.einsum("bhij,bjhd->bihd", att, v).reshape(B, N, D)
+        
         return self.out(msg), att
 
 
 class RainGNN(nn.Module):
-    def __init__(self, n_features, n_cities, dim=64, heads=4, lead_dim=16, dropout=0.2,
-                 edge_dim=3, use_graph=True):
+    def __init__(self, 
+            n_features, 
+            n_cities, 
+            dim=64, 
+            mlp_hidden_dim_1=128, 
+            mlp_hidden_dim_2=64, 
+            mlp_hidden_dim_3=32, 
+            mlp_dropout_1=0.3,
+            mlp_dropout_2=0.2,
+            mlp_dropout_3=0.1,
+            heads=4, 
+            lead_dim=16, 
+            dropout=0.2, 
+            edge_dim=3, 
+            use_graph=True
+        ):
         super().__init__()
+
         self.use_graph = use_graph
         self.gru = nn.GRU(n_features + 4, dim, batch_first=True)
         self.city = nn.Embedding(n_cities, dim)
+
         self.graph = GraphAttention(dim, edge_dim, heads) if use_graph else None
+
         self.norm = nn.LayerNorm(dim)
         self.lead = nn.Embedding(C.MAX_HORIZON, lead_dim)
+
         self.drop = nn.Dropout(dropout)
-        self.head = nn.Sequential(nn.Linear(2 * dim + lead_dim + 4, dim), nn.ReLU(),
-                                  nn.Dropout(dropout), nn.Linear(dim, len(C.CLASS_NAMES)))
+        self.head = nn.Sequential(
+            nn.Linear(2 * dim + lead_dim + 4, mlp_hidden_dim_1), 
+            nn.ReLU(),
+            nn.Dropout(mlp_dropout_1), 
+
+            nn.Linear(mlp_hidden_dim_1, mlp_hidden_dim_2),
+            nn.ReLU(),
+            nn.Dropout(mlp_dropout_2),
+
+            nn.Linear(mlp_hidden_dim_2, mlp_hidden_dim_3),
+            nn.ReLU(),
+            nn.Dropout(mlp_dropout_3),
+            
+            nn.Linear(mlp_hidden_dim_3, len(C.CLASS_NAMES)))
 
     def forward(self, x, cal_past, cal_future, edge):
         """x [B, L, N, F], cal_past [B, L, 4], cal_future [B, H, 4], edge [B, N, N, E]

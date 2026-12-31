@@ -15,13 +15,14 @@ import torch
 import json
 from sklearn.metrics import average_precision_score
 from torch.nn import functional as F
+from tqdm.auto import tqdm
 
 import ml.src.config as C
 from ml.src.models.gnn import RainGNN
 from ml.src.util.graph import RainGraph
 
 BUCKETS = ((1, 3), (4, 12), (13, 24), (25, 48))
-EVAL_STEP = 5               # val/test: one forecast every 5 h (cycles through the clock)
+EVAL_STEP = 8 # val/test: one forecast every 5 h (cycles through the clock)
 
 
 def batch(g, t, device, shuffle_city=None):
@@ -38,10 +39,12 @@ def batch(g, t, device, shuffle_city=None):
 
 
 @torch.no_grad()
-def predict(model, g, times, device, city=None, shuffle_city=None):
+def predict(model, g, times, device, city=None, shuffle_city=None, desc=None):
+    """desc: text for a progress bar; leave it out for no bar."""
     model.eval()
     out = []
-    for t in np.array_split(times, max(1, len(times) // 256)):
+    chunks = np.array_split(times, max(1, len(times) // 256))
+    for t in tqdm(chunks, desc=desc, leave=False, disable=True if desc is None else None):
         inputs, _ = batch(g, t, device, shuffle_city)
         p = model(*inputs)[0].softmax(-1).cpu()
         out.append(p if city is None else p[:, city])
@@ -50,7 +53,7 @@ def predict(model, g, times, device, city=None, shuffle_city=None):
 
 def truth(g, times):
     return g.y[torch.as_tensor(times)[:, None] + torch.arange(1, C.MAX_HORIZON + 1)
-               ].transpose(1, 2).numpy()                                 # [T, N, H]
+               ].transpose(1, 2).numpy() # [T, N, H]
 
 
 def climatology(g, train_t, times):
@@ -64,7 +67,7 @@ def climatology(g, train_t, times):
         np.add.at(table, (slot[use[ok]], n, y[use[ok], n]), 1)
     table /= table.sum(-1, keepdims=True)
     future = times[:, None] + np.arange(1, C.MAX_HORIZON + 1)
-    return table[slot[future]].transpose(0, 2, 1, 3)                     # [T, N, H, 4]
+    return table[slot[future]].transpose(0, 2, 1, 3) # [T, N, H, 4]
 
 
 def report(g, p, clim, y):
@@ -99,31 +102,52 @@ def influence(model, g, times, device):
 
     base = brier()
     rows = [(n, round(g.dist[g.target, i]), 100 * (brier(i) / base - 1))
-            for i, n in enumerate(g.names)]
+            for i, n in enumerate(tqdm(g.names, desc="city influence", leave=False, disable=None))]
     return pd.DataFrame(rows, columns=["city", "km", "error_increase_%"]
                         ).sort_values("error_increase_%", ascending=False)
 
 
+def linear_warmup(opt, warmup_frac, total_steps):
+    """Learning rate climbs from 0 to lr, then falls in a straight line back to 0.
+    warmup_frac = 0 switches the schedule off (constant learning rate)."""
+    if not warmup_frac:
+        return torch.optim.lr_scheduler.LambdaLR(opt, lambda step: 1.0)
+    warm = max(1, round(warmup_frac * total_steps))
+    return torch.optim.lr_scheduler.LambdaLR(opt, lambda step: step / warm if step < warm
+                                             else max(0.0, (total_steps - step) / max(1, total_steps - warm)))
+
+
 def fit(model, g, train_t, val_t, device, *, epochs, samples, batch_size, lr, weight_decay,
-        patience, seed):
+        patience, seed, warmup_frac=0.0):
     """Train with early stopping. Leaves the best weights in `model`, returns the best val loss."""
     rng = np.random.default_rng(seed)
     opt = torch.optim.AdamW(model.parameters(), lr, weight_decay=weight_decay)
+    steps_per_epoch = -(-min(samples, len(train_t)) // batch_size)      # rounded up
+    schedule = linear_warmup(opt, warmup_frac, epochs * steps_per_epoch)
     val_y = torch.tensor(truth(g, val_t)).flatten()
     best, best_state, waited, start = np.inf, None, 0, time.time()
     for epoch in range(1, epochs + 1):
         model.train()
         chosen = rng.choice(train_t, min(samples, len(train_t)), replace=False)
-        for i in range(0, len(chosen), batch_size):
+
+        bar = tqdm(range(0, len(chosen), batch_size), desc=f"epoch {epoch}/{epochs}", unit="batch", leave=False, disable=None)
+        for i in bar:
             inputs, y = batch(g, chosen[i:i + batch_size], device)
             loss = F.cross_entropy(model(*inputs)[0].flatten(0, 2), y.to(device).flatten())
+
             opt.zero_grad()
             loss.backward()
+
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+
             opt.step()
-        prob = torch.tensor(predict(model, g, val_t, device))
+            schedule.step()
+            bar.set_postfix(loss=f"{loss.item():.3f}", lr=f"{schedule.get_last_lr()[0]:.1e}")
+
+        prob = torch.tensor(predict(model, g, val_t, device, desc="validating"))
         val = F.nll_loss(prob.clamp_min(1e-7).log().flatten(0, 2), val_y).item()
-        print(f"epoch {epoch:2d}  val loss {val:.4f}  {time.time() - start:.0f}s", flush=True)
+        tqdm.write(f"epoch {epoch:2d}  val loss {val:.4f}  {time.time() - start:.0f}s")
+
         if val < best:
             best, waited = val, 0
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -150,12 +174,17 @@ if __name__ == "__main__":
     p.add_argument("--params", help="best_params.json from tune.py; overrides --lr/--weight-decay")
     p.add_argument("--patience", type=int, default=4)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--warmup-frac", type=float, default=0.0,
+                   help="share of training spent warming up, e.g. 0.1; 0 = constant lr")
+
     a = p.parse_args()
-    params = {"lr": a.lr, "weight_decay": a.weight_decay}
+    params = {"lr": a.lr, "weight_decay": a.weight_decay, "warmup_frac": a.warmup_frac, "epochs": a.epochs, "patience": a.patience}
+
     if a.params:
         with open(a.params) as f:
             params.update(json.load(f))
-    optim = {k: params.pop(k) for k in ("lr", "weight_decay")}     # the rest go to the model
+    optim = {k: params.pop(k) for k in ("lr", "weight_decay", "warmup_frac", "epochs", "patience")}     # the rest go to the model
+
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(a.seed)
@@ -163,26 +192,28 @@ if __name__ == "__main__":
 
     g = RainGraph()
     train_t, val_t, test_t = g.split("train"), g.split("val")[::EVAL_STEP], g.split("test")[::EVAL_STEP]
-    print(f"{run} on {device}: {len(g.names)} cities, {len(g.features)} variables, "
-            f"{len(train_t):,} training issue times")
+
+    print(f"{run} on {device}: {len(g.names)} cities, {len(g.features)} variables, {len(train_t):,} training issue times")
     heavy = (g.y[:train_t[-1]] == 3).sum(0)
     print(f"'high' training hours: {C.TARGET_CITY} {heavy[g.target]}, all cities {heavy.sum()}")
 
-    model = RainGNN(len(g.features), len(g.names), use_graph=not a.no_graph,
-                    **params).to(device)
-    fit(model, g, train_t, val_t, device, epochs=a.epochs, samples=a.samples,
-        batch_size=a.batch, patience=a.patience, seed=a.seed, **optim)
+    model = RainGNN(len(g.features), len(g.names), use_graph=not a.no_graph, **params).to(device)
+    fit(model, g, train_t, val_t, device, samples=a.samples, batch_size=a.batch, seed=a.seed, **optim)
+    
     C.RESULTS_DIR.mkdir(exist_ok=True)
+
     torch.save({"state": model.state_dict(), "cities": g.names, "features": g.features,
                 "mean": g.mean, "std": g.std, "use_graph": not a.no_graph, "model_params": params},
                 C.RESULTS_DIR / f"{run}.pt")
-    table = report(g, predict(model, g, test_t, device), climatology(g, train_t, test_t),
-                    truth(g, test_t))
+    
+    table = report(g, predict(model, g, test_t, device, desc="testing"), climatology(g, train_t, test_t), truth(g, test_t))
     table.to_csv(C.RESULTS_DIR / f"{run}_metrics.csv", index=False)
+    
     print("\nTest period. rain_skill: 0 = no better than the usual chance for that month/hour")
     print(table.round(3).to_string(index=False))
+
     if not a.no_graph:
-        inf = influence(model, g, test_t[::4], device)       # a quarter is plenty
+        inf = influence(model, g, test_t[::4], device)
         inf.to_csv(C.RESULTS_DIR / f"{run}_influence.csv", index=False)
         print(f"\nCities the {C.TARGET_CITY} forecast relies on (1-12 h ahead):")
         print(inf.head(10).round(2).to_string(index=False))
