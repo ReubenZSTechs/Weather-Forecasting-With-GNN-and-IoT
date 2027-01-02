@@ -1,81 +1,113 @@
-"""The model, in plain PyTorch (no torch-geometric needed).
+"""
+The rain GNN, in plain PyTorch.
 
-  1. GRU: reads the last 48 h of each city            -> one summary vector per city
-  2. Graph attention: each city collects messages from the others. How much it listens
-     depends on both summaries, the distance, and whether the wind blows from there to here
-  3. Decoder: summary + lead time + target clock/season -> 4 class scores for each hour 1..48
+  1. GRU             : reads the last 48 hours of every city -> one summary vector per city
+  2. Graph attention : every city collects messages from the other cities. How much it listens depends
+                       on both summaries, the distance, and whether the wind blows from there to here
+  3. MLP             : summary + messages + lead hour + calendar -> 4 class scores for each hour 1..48
+
+Shapes: B = batch, L = hours of history, N = cities, F = features, H = hours to predict, D = dim.
 """
 import torch
 from torch import nn
-from torch.nn import functional as F
+from torch.nn import functional as func
 
-import ml.src.config as C
+from ml.src.config import CONFIG
+
+CALENDAR_DIM = 4      # sin/cos of the hour and of the day of the year
+EDGE_DIM = 3          # closeness, wind, closeness * wind
 
 
 class GraphAttention(nn.Module):
-    def __init__(self, dim, edge_dim, heads=4):
+    """One round of messages between the cities."""
+
+    def __init__(self, dim: int, edge_dim: int, heads: int = 4):
         super().__init__()
-        if dim % heads:
+
+        if dim % heads != 0:
             raise ValueError(f"dim ({dim}) must be divisible by heads ({heads})")
+
         self.heads = heads
-        self.q, self.k, self.v = (nn.Linear(dim, dim) for _ in range(3))
-        self.q_norm, self.k_norm = nn.RMSNorm(dim // heads), nn.RMSNorm(dim // heads)
-        self.edge = nn.Linear(edge_dim, heads)
-        self.out = nn.Linear(dim, dim)
+        self.head_dim = dim // heads
 
-        # "Listen to nobody" option, so a useless neighbour can be ignored.
-        self.null = nn.Parameter(torch.zeros(heads))
+        self.query_layer = nn.Linear(dim, dim)
+        self.key_layer = nn.Linear(dim, dim)
+        self.value_layer = nn.Linear(dim, dim)
+        self.query_norm = nn.RMSNorm(self.head_dim)
+        self.key_norm = nn.RMSNorm(self.head_dim)
 
-    def forward(self, h, edge):
-        B, N, D = h.shape
-        q, k, v = (f(h).view(B, N, self.heads, -1) for f in (self.q, self.k, self.v))
-        q, k, v = self.q_norm(q), self.k_norm(k), F.gelu(v)
+        self.edge_layer = nn.Linear(edge_dim, heads)
+        self.output_layer = nn.Linear(dim, dim)
 
-        score = torch.einsum("bihd,bjhd->bhij", q, k) / q.shape[-1] ** 0.5
-        score = score + self.edge(edge).permute(0, 3, 1, 2)
-        score = score.masked_fill(torch.eye(N, dtype=torch.bool, device=h.device), float("-inf"))
+        # Score of "listen to nobody", so that useless neighbours can be ignored
+        self.nobody_score = nn.Parameter(torch.zeros(heads))
 
-        null = self.null.view(1, -1, 1, 1).expand(B, -1, N, 1)
+    def split_heads(self, x: torch.Tensor) -> torch.Tensor:
+        """[B, N, D] -> [B, N, heads, head_dim]"""
+        return x.view(x.size(0), x.size(1), self.heads, self.head_dim)
 
-        att = torch.cat([score, null], -1).softmax(-1)[..., :N]         # [B, heads, to, from]
-        msg = torch.einsum("bhij,bjhd->bihd", att, v).reshape(B, N, D)
-        
-        return self.out(msg), att
+    def forward(self, city_state: torch.Tensor, edges: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """city_state [B, N, D], edges [B, to, from, E] -> messages [B, N, D], attention [B, heads, to, from]"""
+        batch_size, n_cities, dim = city_state.shape
+
+        query = self.query_norm(self.split_heads(self.query_layer(city_state)))
+        key = self.key_norm(self.split_heads(self.key_layer(city_state)))
+        value = func.gelu(self.split_heads(self.value_layer(city_state)))
+
+        # 1. How interesting is each sender for each receiver?
+        scores = torch.einsum("bihd,bjhd->bhij", query, key) / self.head_dim ** 0.5
+        scores = scores + self.edge_layer(edges).permute(0, 3, 1, 2)
+
+        # 2. A city does not send messages to itself
+        itself = torch.eye(n_cities, dtype=torch.bool, device=city_state.device)
+        scores = scores.masked_fill(itself, float("-inf"))
+
+        # 3. Turn the scores into weights, with "nobody" as one extra sender that sends nothing
+        nobody = self.nobody_score.view(1, -1, 1, 1).expand(batch_size, -1, n_cities, 1)
+        weights = torch.cat([scores, nobody], dim=-1).softmax(dim=-1)
+        attention = weights[..., :n_cities]
+
+        # 4. Weighted sum of the values
+        messages = torch.einsum("bhij,bjhd->bihd", attention, value).reshape(batch_size, n_cities, dim)
+        return self.output_layer(messages), attention
 
 
 class RainGNN(nn.Module):
-    def __init__(self, 
-            n_features, 
-            n_cities, 
-            dim=64, 
-            mlp_hidden_dim_1=128, 
-            mlp_hidden_dim_2=64, 
-            mlp_hidden_dim_3=32, 
-            mlp_dropout_1=0.3,
-            mlp_dropout_2=0.2,
-            mlp_dropout_3=0.1,
-            heads=4, 
-            lead_dim=16, 
-            dropout=0.2, 
-            edge_dim=3, 
-            use_graph=True
+    """Predicts the rain class of every city for each of the next 48 hours."""
+
+    def __init__(self,
+            n_features: int,
+            n_cities: int,
+            dim: int = 64,
+            mlp_hidden_dim_1: int = 128,
+            mlp_hidden_dim_2: int = 64,
+            mlp_hidden_dim_3: int = 32,
+            mlp_dropout_1: float = 0.3,
+            mlp_dropout_2: float = 0.2,
+            mlp_dropout_3: float = 0.1,
+            heads: int = 4,
+            lead_dim: int = 16,
+            dropout: float = 0.2,
+            use_graph: bool = True
         ):
         super().__init__()
-
         self.use_graph = use_graph
-        self.gru = nn.GRU(n_features + 4, dim, batch_first=True)
-        self.city = nn.Embedding(n_cities, dim)
 
-        self.graph = GraphAttention(dim, edge_dim, heads) if use_graph else None
+        # 1. History of each city
+        self.gru_layer = nn.GRU(n_features + CALENDAR_DIM, dim, batch_first=True)
+        self.city_embedding = nn.Embedding(n_cities, dim)
 
-        self.norm = nn.LayerNorm(dim)
-        self.lead = nn.Embedding(C.MAX_HORIZON, lead_dim)
+        # 2. Messages between the cities
+        self.graph_layer = GraphAttention(dim, EDGE_DIM, heads) if use_graph else None
+        self.norm_layer = nn.LayerNorm(dim)
 
-        self.drop = nn.Dropout(dropout)
-        self.head = nn.Sequential(
-            nn.Linear(2 * dim + lead_dim + 4, mlp_hidden_dim_1), 
+        # 3. Prediction
+        self.lead_embedding = nn.Embedding(CONFIG["MAX_HORIZON"], lead_dim)
+        self.dropout_layer = nn.Dropout(dropout)
+        self.mlp_layer = nn.Sequential(
+            nn.Linear(2 * dim + lead_dim + CALENDAR_DIM, mlp_hidden_dim_1),
             nn.ReLU(),
-            nn.Dropout(mlp_dropout_1), 
+            nn.Dropout(mlp_dropout_1),
 
             nn.Linear(mlp_hidden_dim_1, mlp_hidden_dim_2),
             nn.ReLU(),
@@ -84,21 +116,46 @@ class RainGNN(nn.Module):
             nn.Linear(mlp_hidden_dim_2, mlp_hidden_dim_3),
             nn.ReLU(),
             nn.Dropout(mlp_dropout_3),
-            
-            nn.Linear(mlp_hidden_dim_3, len(C.CLASS_NAMES)))
 
-    def forward(self, x, cal_past, cal_future, edge):
-        """x [B, L, N, F], cal_past [B, L, 4], cal_future [B, H, 4], edge [B, N, N, E]
-        returns logits [B, N, H, classes] and attention [B, heads, to, from] (or None)"""
-        B, L, N, _ = x.shape
-        seq = torch.cat([x, cal_past[:, :, None].expand(-1, -1, N, -1)], -1)
-        _, h = self.gru(seq.transpose(1, 2).reshape(B * N, L, -1))
-        own = h[-1].view(B, N, -1) + self.city.weight
-        msg, att = self.graph(own, edge) if self.use_graph else (torch.zeros_like(own), None)
-        state = self.drop(torch.cat([self.norm(own), msg], -1))
-        H = cal_future.shape[1]
-        lead = self.lead.weight[:H]
-        z = torch.cat([state[:, :, None].expand(-1, -1, H, -1),
-                       lead.expand(B, N, -1, -1),
-                       cal_future[:, None].expand(-1, N, -1, -1)], -1)
-        return self.head(z), att
+            nn.Linear(mlp_hidden_dim_3, len(CONFIG["CLASS_NAMES"]))
+        )
+
+    def summarise_history(self, weather: torch.Tensor, calendar_past: torch.Tensor) -> torch.Tensor:
+        """Read the history of every city with the same GRU -> [B, N, D]"""
+        batch_size, n_hours, n_cities, _ = weather.shape
+
+        calendar = calendar_past[:, :, None].expand(-1, -1, n_cities, -1)
+        history = torch.cat([weather, calendar], dim=-1)                                    # [B, L, N, F + 4]
+        history = history.transpose(1, 2).reshape(batch_size * n_cities, n_hours, -1)       # [B * N, L, F + 4]
+
+        _, last_state = self.gru_layer(history)
+        summary = last_state[-1].view(batch_size, n_cities, -1)
+        return summary + self.city_embedding.weight
+
+    def forward(self, weather: torch.Tensor, calendar_past: torch.Tensor, calendar_future: torch.Tensor,
+                edges: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """
+        weather [B, L, N, F], calendar_past [B, L, 4], calendar_future [B, H, 4], edges [B, N, N, 3]
+        -> class scores [B, N, H, 4] and attention [B, heads, to, from] (None without the graph)
+        """
+        # 1. One summary per city
+        summary = self.summarise_history(weather, calendar_past)
+        batch_size, n_cities, _ = summary.shape
+
+        # 2. Messages from the other cities
+        if self.use_graph:
+            messages, attention = self.graph_layer(summary, edges)
+        else:
+            messages, attention = torch.zeros_like(summary), None
+
+        state = self.dropout_layer(torch.cat([self.norm_layer(summary), messages], dim=-1))  # [B, N, 2D]
+
+        # 3. Predict every hour from the same state plus what is known about that hour
+        n_hours = calendar_future.size(1)
+        decoder_input = torch.cat([
+            state[:, :, None].expand(-1, -1, n_hours, -1),
+            self.lead_embedding.weight[:n_hours].expand(batch_size, n_cities, -1, -1),
+            calendar_future[:, None].expand(-1, n_cities, -1, -1),
+        ], dim=-1)
+
+        return self.mlp_layer(decoder_input), attention

@@ -34,7 +34,7 @@ dist/
 .vite/
 
 # Model weights
-models/
+/models/
 
 # Private and intermediate data
 data/
@@ -53,3 +53,7 @@ logs/
 
 # Runtime metrics written by backend/core/observability
 backend/core/logging/*.jsonl
+
+# ESP32 firmware: build files and passwords
+.pio/
+IoT/firmware/include/config.h

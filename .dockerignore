@@ -1,0 +1,10 @@
+# Only code goes into the images. The model in results/ is mounted by docker-compose.
+.git
+.env
+data
+results
+docs
+frontend
+**/__pycache__
+**/.pio
+IoT/firmware

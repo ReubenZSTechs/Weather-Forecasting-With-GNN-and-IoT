@@ -1,0 +1,7 @@
+# Devices can only send readings
+user weather-device
+topic write weather/+/readings
+
+# The bridge can only read them
+user weather-bridge
+topic read weather/+/readings
