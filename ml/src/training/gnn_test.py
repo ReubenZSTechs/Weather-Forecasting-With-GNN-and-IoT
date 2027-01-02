@@ -1,117 +1,161 @@
-"""Test a trained rain GNN on the test period (VAL_END in config.py onward).
+"""
+Test a trained rain GNN on the test period (VAL_END in config.py onward).
 
-    python -m rain_gnn.training.gnn_test
-    python -m rain_gnn.training.gnn_test --checkpoint results/gnn_seed1.pt --city Bogor
+    python -m ml.src.training.gnn_test
+    python -m ml.src.training.gnn_test --checkpoint results/gnn_seed1.pt --city Bogor
 
-Prints three things, and saves them next to the checkpoint:
-  1. skill      - is it better than the usual rain chance for that month and hour?
-  2. alerts     - if the app warns about rain, how often is it right, and what does it miss?
-  3. calibration- when it says 70%, does it rain about 70% of the time?
+Prints these tables, saves them next to the checkpoint, and draws them in results/figures/<run>/test_<city>/:
+  1. skill       : is the model better than the usual rain chance for that month and hour?
+  2. city_skill  : in which cities does the forecast work?
+  3. confusion   : which classes does the model mix up?
+  4. alerts      : when the app warns about rain, how often is it right, and what does it miss?
+  5. calibration : when the model says 70%, does it rain about 70% of the time?
 """
 import argparse
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import torch
-from sklearn.metrics import precision_recall_curve
 
-from ml.src import config as C
-from ml.src.util.graph import RainGraph
+from ml.src.config import CONFIG
+from ml.src.models.checkpoint import checkpoint_path, load_checkpoint
 from ml.src.models.gnn import RainGNN
-from ml.src.training.gnn_train import BUCKETS, EVAL_STEP, climatology, predict, report, truth
+from ml.src.plots import test_plots
+from ml.src.training.gnn_train import get_device
+from ml.src.training.metrics import (
+    alert_table,
+    calibration_table,
+    city_skill_table,
+    climatology,
+    compute_metrics,
+    confusion_table,
+    hourly_skill_table,
+    predict_probabilities,
+    skill_table,
+)
+from ml.src.util.console import print_section, print_settings, print_table
+from ml.src.util.graph import RainGraph
 
-LEVELS = {"any rain": 1, "medium or high": 2, "high": 3}
-
-
-def load(path, device):
-    """Rebuild the model from its checkpoint, with the data scaled exactly as in training."""
-    # weights_only=False because the file also holds numpy arrays. Only open files you trust.
-    ck = torch.load(path, map_location=device, weights_only=False)
-    g = RainGraph()
-    if g.names != ck["cities"] or g.features != ck["features"]:
-        raise SystemExit("The downloaded data has different cities or variables from the ones this "
-                         "model was trained on. Retrain, or restore the original data.")
-    g.x = torch.tensor(((g.x.numpy() * g.std + g.mean) - ck["mean"]) / ck["std"],
-                       dtype=torch.float32)
-    model = RainGNN(len(g.features), len(g.names), use_graph=ck["use_graph"],
-                    **ck.get("model_params", {})).to(device)
-    model.load_state_dict(ck["state"])
-    return model, g
+EXAMPLE_DAYS = 14
 
 
-def best_threshold(event, prob):
-    """The probability cut-off with the best F1 score."""
-    precision, recall, cut = precision_recall_curve(event, prob)
-    f1 = 2 * precision * recall / np.maximum(precision + recall, 1e-9)
-    return cut[f1[:-1].argmax()]
+def load_model_and_data(path: Path, device: str) -> tuple[RainGNN, RainGraph, dict]:
+    """Load a checkpoint, and the data scaled exactly as it was during training."""
+    if not path.exists():
+        raise SystemExit(f"{path} not found. Train a model first.")
+
+    model, checkpoint = load_checkpoint(path, device=device)
+    graph = RainGraph()
+
+    if graph.city_names != checkpoint["city_names"] or graph.feature_names != checkpoint["feature_names"]:
+        raise SystemExit("The downloaded data has other cities or variables than this model was trained on. "
+                         "Check DATA_SOURCE in config.py, or train a new model.")
+
+    graph.use_scaling(checkpoint["mean"], checkpoint["std"])
+    return model, graph, checkpoint
 
 
-def alerts(g, p_val, y_val, p_test, y_test):
-    """Cut-offs are chosen on validation data (all cities), then judged on the test period."""
-    rows = []
-    for level, k in LEVELS.items():
-        for lo, hi in BUCKETS:
-            s = slice(lo - 1, hi)
-            event_val = y_val[:, :, s] >= k
-            if not event_val.any():
-                continue
-            cut = best_threshold(event_val.ravel(), p_val[:, :, s, k:].sum(-1).ravel())
-            event = y_test[:, g.target, s] >= k
-            warned = p_test[:, g.target, s, k:].sum(-1) >= cut
-            hits = (event & warned).sum()
-            rows.append({"level": level, "hours_ahead": f"{lo}-{hi}", "warn_above": cut,
-                         "events": int(event.sum()),
-                         "right_when_warned": hits / warned.sum() if warned.any() else np.nan,
-                         "events_caught": hits / event.sum() if event.any() else np.nan})
-    return pd.DataFrame(rows)
+def example_forecast(graph: RainGraph, test_times: np.ndarray, probabilities: np.ndarray,
+                     usual: np.ndarray) -> pd.DataFrame:
+    """
+    The start of the test period for the target city. A new forecast starts every EVAL_STEP hours,
+    so the first EVAL_STEP hours of each forecast together make one line without gaps.
+    """
+    step, city = CONFIG["EVAL_STEP"], graph.target_index
+    n_forecasts = EXAMPLE_DAYS * 24 // step
+    hours = (test_times[:n_forecasts, None] + np.arange(1, step + 1)).ravel()
+
+    # The rain input is scaled log(1 + mm), so calculate back to mm
+    column = graph.feature_names.index("precipitation")
+    rain_log_scale = graph.inputs[hours, city, column].numpy() * graph.std[city, column] + graph.mean[city, column]
+
+    return pd.DataFrame({
+        "time": graph.times[hours],
+        "rain_chance": 1 - probabilities[:n_forecasts, city, :step, 0].ravel(),
+        "usual_chance": 1 - usual[:n_forecasts, city, :step, 0].ravel(),
+        "rain_mm": np.expm1(rain_log_scale),
+    })
 
 
-def calibration(p_test, y_test):
-    """All cities and lead times together."""
-    prob, rain = 1 - p_test[..., 0].ravel(), y_test.ravel() > 0
-    group = np.minimum((prob * 10).astype(int), 9)
-    rows = [{"forecast": f"{b * 10}-{b * 10 + 10}%", "mean_forecast": prob[group == b].mean(),
-             "actually_rained": rain[group == b].mean(), "cases": int((group == b).sum())}
-            for b in range(10) if (group == b).any()]
-    return pd.DataFrame(rows)
+def draw_charts(graph: RainGraph, tables: dict[str, pd.DataFrame], probabilities: np.ndarray, usual: np.ndarray,
+                labels: np.ndarray, test_times: np.ndarray, folder: Path):
+    """One chart per question."""
+    city = graph.target_city
+    test_plots.plot_skill_by_hour(hourly_skill_table(graph, probabilities, usual, labels), city, folder)
+    test_plots.plot_skill_heatmap(tables["city_skill"], folder)
+    test_plots.plot_confusion_matrix(tables["confusion"].set_index("really"), folder)
+    test_plots.plot_alerts(tables["alerts"], city, folder)
+    test_plots.plot_precision_recall(probabilities, labels, folder)
+    test_plots.plot_calibration(tables["calibration"], folder)
+    test_plots.plot_example_forecast(example_forecast(graph, test_times, probabilities, usual), city, folder)
+
+
+def testing(model: RainGNN, graph: RainGraph, cutoffs: dict, device: str, folder: Path) -> dict[str, pd.DataFrame]:
+    """Final evaluation of the model. Draws the charts and returns the tables."""
+    # 1. Predictions, the usual rain chance to compare with, and the truth
+    test_times = graph.split("test")[::CONFIG["EVAL_STEP"]]
+    probabilities = predict_probabilities(model, graph, test_times, device, description="testing")
+    usual = climatology(graph, graph.split("train"), test_times)
+    labels = graph.true_classes(test_times)
+
+    print_settings({
+        "test period": f"{graph.times[test_times[0]]:%Y-%m-%d} to {graph.times[test_times[-1]]:%Y-%m-%d}",
+        "forecasts": f"{len(test_times):,} (one every {CONFIG['EVAL_STEP']} hours)",
+        "hours judged": f"{labels.size:,} (forecasts x cities x 48 hours)",
+    })
+
+    # 2. Scores over everything, next to the scores of the usual rain chance
+    overall = pd.DataFrame([
+        {"forecast": "model", **compute_metrics(probabilities, labels)},
+        {"forecast": "usual rain chance", **compute_metrics(usual, labels)},
+    ])
+
+    # 3. One table per question
+    tables = {
+        "overall": overall,
+        "skill": skill_table(graph, probabilities, usual, labels),
+        "city_skill": city_skill_table(graph, probabilities, usual, labels),
+        "confusion": confusion_table(probabilities, labels).rename_axis("really").reset_index(),
+        "alerts": alert_table(graph, cutoffs, probabilities, labels),
+        "calibration": calibration_table(probabilities, labels),
+    }
+
+    draw_charts(graph, tables, probabilities, usual, labels, test_times, folder)
+    return tables
+
+
+def parse_arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--checkpoint", type=Path, default=checkpoint_path())
+    parser.add_argument("--city", default=CONFIG["TARGET_CITY"])
+    return parser.parse_args()
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--checkpoint", type=Path, default=C.RESULTS_DIR / "gnn_seed0.pt")
-    p.add_argument("--city", default=C.TARGET_CITY)
-    a = p.parse_args()
-    if not a.checkpoint.exists():
-        raise SystemExit(f"{a.checkpoint} not found. Train a model first.")
+    args = parse_arguments()
+    device = get_device()
+    run_name, city_name = args.checkpoint.stem, args.city.replace(" ", "_")
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    model, g = load(a.checkpoint, device)
-    if a.city not in g.names:
-        raise SystemExit(f"Unknown city. Choose from: {', '.join(g.names)}")
-    C.TARGET_CITY, g.target = a.city, g.names.index(a.city)
+    model, graph, checkpoint = load_model_and_data(args.checkpoint, device)
+    graph.set_target(args.city)
 
-    val_t, test_t = g.split("val")[::EVAL_STEP], g.split("test")[::EVAL_STEP]
-    print(f"{a.checkpoint} on {device}: {len(test_t):,} forecasts, "
-          f"{g.times[test_t[0]]:%Y-%m-%d} to {g.times[test_t[-1]]:%Y-%m-%d}")
-    p_val = predict(model, g, val_t, device, desc="validation period")
-    p_test = predict(model, g, test_t, device, desc="test period")
-    y_val, y_test = truth(g, val_t), truth(g, test_t)
+    print_section(f"TESTING {run_name}")
+    tables = testing(model, graph, cutoffs=checkpoint["warning_cutoffs"], device=device,
+                     folder=CONFIG["FIGURE_DIR"] / run_name / f"test_{city_name}")
 
-    tables = {
-        "skill": report(g, p_test, climatology(g, g.split("train"), test_t), y_test),
-        "alerts": alerts(g, p_val, y_val, p_test, y_test),
-        "calibration": calibration(p_test, y_test),
+    titles = {
+        "overall": "Overall, all cities and hours (accuracy looks high because most hours are dry)",
+        "skill": "Skill (rain_skill: 0 = no better than the usual chance, 1 = perfect)",
+        "city_skill": "Rain skill per city and hours ahead",
+        "confusion": "Confusion matrix in hours (columns = most likely class)",
+        "alerts": f"Rain warnings for {args.city}",
+        "calibration": "Calibration, all cities (the two middle columns should match)",
     }
-    titles = {"skill": "Skill (rain_skill: 0 = no better than the usual chance, 1 = perfect)",
-              "alerts": f"Rain warnings for {a.city}",
-              "calibration": "Calibration, all cities (the two middle columns should match)"}
+    print_section("RESULTS")
     for name, table in tables.items():
-        out = a.checkpoint.with_name(f"{a.checkpoint.stem}_{a.city.replace(' ', '_')}_{name}.csv")
-        table.to_csv(out, index=False)
-        print(f"\n{titles[name]}\n{table.round(3).to_string(index=False)}")
-    print(f"\nSaved 3 tables in {a.checkpoint.parent}/")
+        table.to_csv(args.checkpoint.with_name(f"{run_name}_{city_name}_{name}.csv"), index=False)
+        print_table(table, title=titles[name])
+    print(f"\n{len(tables)} tables saved in {args.checkpoint.parent}/")
 
 
 if __name__ == "__main__":

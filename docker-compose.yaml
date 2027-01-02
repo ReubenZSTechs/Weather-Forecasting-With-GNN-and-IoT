@@ -1,0 +1,77 @@
+# The whole backend:  ESP32 -> mosquitto -> mqtt-bridge -> api -> postgres
+# Start it with:      docker compose up --build -d
+services:
+
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-weather}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-weather}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"     # only this computer can connect
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  mosquitto:
+    image: eclipse-mosquitto:2
+    command: ["sh", "/mosquitto/config/start.sh"]
+    environment:
+      MQTT_DEVICE_PASSWORD: ${MQTT_DEVICE_PASSWORD:?set it in .env}
+      MQTT_BRIDGE_PASSWORD: ${MQTT_BRIDGE_PASSWORD:?set it in .env}
+    volumes:
+      - ./IoT/mosquitto:/mosquitto/config:ro
+      - mosquitto-data:/mosquitto/data
+    ports:
+      - "${MQTT_PORT:-1883}:1883"                   # the ESP32 connects from the local network
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-weather}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-weather}
+      API_KEY: ${API_KEY:?set it in .env}
+      DEVICE_CITIES: ${DEVICE_CITIES:-{"esp32-jakarta-01":"Jakarta"}}
+      FRONTEND_ORIGINS: ${FRONTEND_ORIGINS:-["http://localhost:5173"]}
+    volumes:
+      - ./results:/app/results:ro                   # the trained model
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+
+  mqtt-bridge:
+    build: IoT/injest
+    environment:
+      MQTT_HOST: mosquitto
+      MQTT_BRIDGE_PASSWORD: ${MQTT_BRIDGE_PASSWORD:?set it in .env}
+      API_URL: http://api:8000
+      API_KEY: ${API_KEY:?set it in .env}
+    depends_on:
+      - mosquitto
+      - api
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  mosquitto-data:
